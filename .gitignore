@@ -2,3 +2,6 @@
 .vscode
 __pycache__
 *.hex
+
+target/
+Cargo.lock
