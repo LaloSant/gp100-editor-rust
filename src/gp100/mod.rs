@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod protocol;
+pub mod startup;
 
 pub use catalog::{ControlKind, EffectBlock, EffectControl, Gp100Catalog};
 pub use protocol::{

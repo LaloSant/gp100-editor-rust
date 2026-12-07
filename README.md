@@ -2,6 +2,8 @@
 
 A native desktop editor for the pedalboard Valeton GP-100. The Rust application uses eGUI for its interface and communicates with the pedal over paired MIDI input/output ports.
 
+NOTE: this is a work in progress. This app doesn't garantee full operability and crashes may occur. (They have happened to me)
+
 ## Run
 
 ```sh
@@ -25,10 +27,12 @@ cargo test
 - Effect type, block enable, and per-effect parameter controls
 - Master Volume (0–99), BPM (40–250), and P-VOL (0–99) controls
 - SysEx command encoding for the patch, global-control, and effect operations above
+- Startup synchronization reads all 99 User preset dumps and displays decoded preset names
+- Startup feedback updates pedal order, block enable, patch selection, and global controls when the pedal reports them
 
 ## Limitations
 
-Global-control write frames mirror the captured response format and still need validation against the hardware. GUI pedal reordering now sends the captured `0x11` order-frame format; verify the pedal accepts app-originated order changes. Global-control values start at editor defaults; there is no startup query to read the pedal's current values. The app synchronizes recognized global-control reports, block on/off state, pedal order, and patch selection, but does not yet decode effect parameter readback.
+Startup synchronization is read-only and shows a progress modal while reading the User presets. It decodes preset names, but not effect types, effect parameters, or per-preset volume from the preset data. The long system/global-settings responses are recognized but their fields are not decoded. Master Volume, BPM, and P-VOL update only if the pedal sends their standalone feedback reports during startup; this is not guaranteed by the available captures. Global-control write frames mirror the captured response format and still need hardware validation. GUI pedal reordering sends the captured `0x11` order-frame format; verify the pedal accepts app-originated order changes. See [Startup technical notes](Examples%20Msg/Startup/TECHNICAL_NOTES.md) for verified message shapes and unresolved fields.
 
 ## Protocol observations
 
@@ -50,6 +54,8 @@ Global-control write frames mirror the captured response format and still need v
 # Editor para Valeton GP-100 (Rust)
 
 Un editor de escritorio nativo para la pedalera Valeton GP-100. Esta aplicación, desarrollada en Rust, utiliza eGUI para su interfaz y se comunica con el pedal a través de puertos de entrada y salida MIDI vinculados.
+
+NOTA: Este es un proyecto en progreso. Operatibilidad completa no esta garantizada y crashes en la pedalera pueden ocurrir.
 
 ## Ejecución
 
@@ -74,10 +80,12 @@ cargo test
 - Controles para el tipo de efecto, activación/desactivación de bloques y parámetros específicos de cada efecto.
 - Controles Master Volume (0–99), BPM (40–250) y P-VOL (0–99).
 - Codificación SysEx para las operaciones de *patches*, controles globales y efectos mencionadas anteriormente.
+- La sincronización al iniciar lee los 99 *patches* de usuario y muestra sus nombres decodificados.
+- La respuesta del pedal actualiza el orden, la activación de bloques, el *patch* seleccionado y los controles globales cuando el pedal envía esos datos.
 
 ## Limitaciones
 
-Los mensajes de escritura de los controles globales replican el formato observado en las respuestas capturadas y aún deben validarse con el hardware. Al reordenar pedales en la interfaz, ahora se envía el formato de mensaje `0x11` capturado; verifica que el pedal acepte los cambios iniciados por la aplicación. Los controles globales empiezan con valores predeterminados del editor; no hay una consulta inicial para leer los valores actuales del pedal. La aplicación sincroniza las respuestas reconocidas de controles globales, activación/desactivación de bloques, orden de pedales y selección del *patch*, pero todavía no interpreta la lectura de parámetros de efectos.
+La sincronización al iniciar es de solo lectura y muestra el progreso mientras lee los *patches* de usuario. Decodifica los nombres de los *patches*, pero no los tipos de efecto, sus parámetros ni el volumen individual de cada *patch*. Se reconocen las respuestas largas de configuración del sistema y controles globales, pero sus campos aún no se decodifican. Master Volume, BPM y P-VOL solo se actualizan si el pedal envía sus informes de respuesta independientes durante el inicio; las capturas disponibles no garantizan que esto ocurra siempre. Los mensajes de escritura de los controles globales replican el formato observado y aún deben validarse con el hardware. Al reordenar pedales desde la interfaz, se envía el formato `0x11` capturado; verifica que el pedal acepte esos cambios. Consulta las [notas técnicas de inicio](Examples%20Msg/Startup/TECHNICAL_NOTES.md) para ver los mensajes verificados y los campos aún desconocidos.
 
 ## Observaciones del protocolo
 

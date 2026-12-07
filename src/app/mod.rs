@@ -1,12 +1,14 @@
+mod startup_sync;
 mod state;
 mod ui;
 
 use crate::gp100::{self, Gp100Catalog, PatchBank};
 use crate::midi::{self, MidiDevice, MidiSession};
 use eframe::{egui, App, Frame};
+use startup_sync::StartupSync;
 use state::{BlockState, EditorCommand, GlobalControlValues, PatchSelection};
 use std::collections::VecDeque;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CATALOG_JSON: &str = include_str!("../gp100/catalog.json");
 const MAX_DEBUG_ENTRIES: usize = 500;
@@ -22,6 +24,8 @@ pub struct Gp100App {
     midi_devices: Vec<MidiDevice>,
     selected_device: Option<usize>,
     session: Option<MidiSession>,
+    startup_sync: Option<StartupSync>,
+    user_preset_names: Vec<Option<String>>,
     selected_patch: PatchSelection,
     debug_log: VecDeque<String>,
 }
@@ -63,6 +67,8 @@ impl Gp100App {
             midi_devices: Vec::new(),
             selected_device: None,
             session: None,
+            startup_sync: None,
+            user_preset_names: vec![None; gp100::startup::USER_PRESET_COUNT],
             selected_patch: PatchSelection {
                 bank: PatchBank::User,
                 index: 0,
@@ -104,6 +110,7 @@ impl Gp100App {
     fn toggle_connection(&mut self) {
         if self.session.is_some() {
             self.session = None;
+            self.startup_sync = None;
             self.last_error = None;
             self.push_debug("MIDI: disconnected");
             return;
@@ -124,6 +131,9 @@ impl Gp100App {
                 self.session = Some(session);
                 self.last_error = None;
                 self.push_debug(format!("MIDI: connected to {}", device.name));
+                let (sync, messages) = StartupSync::begin(Instant::now());
+                self.startup_sync = Some(sync);
+                self.send_startup_messages(messages);
             }
             Err(error) => {
                 let message = format!("Failed to connect: {error:#}");
@@ -224,12 +234,34 @@ impl Gp100App {
     }
 
     fn poll_midi(&mut self) {
+        self.check_startup_timeout();
         let messages: Vec<Vec<u8>> = self
             .session
             .as_ref()
             .map(|session| session.received_messages.try_iter().collect())
             .unwrap_or_default();
         for message in messages {
+            let startup_update = self
+                .startup_sync
+                .as_mut()
+                .map(|sync| sync.on_message(&message, Instant::now()))
+                .unwrap_or_default();
+            if let Some((index, name)) = startup_update.preset_name.as_ref() {
+                if let Some(slot) = self.user_preset_names.get_mut(*index) {
+                    *slot = Some(name.clone());
+                }
+                if (index + 1) % 10 == 0 || index + 1 == gp100::startup::USER_PRESET_COUNT {
+                    self.push_debug(format!(
+                        "MIDI sync: loaded user preset names {}/{}",
+                        index + 1,
+                        gp100::startup::USER_PRESET_COUNT
+                    ));
+                }
+            }
+            for outgoing in startup_update.outgoing {
+                self.send_startup_message(outgoing);
+            }
+
             let patch = gp100::parse_patch_message(&message);
             let block_state = gp100::parse_block_enabled_message(&message);
             let pedal_order = gp100::parse_effect_order_message(&message);
@@ -280,7 +312,73 @@ impl Gp100App {
             if let Some((control, value)) = global_control {
                 entry.push_str(&format!(" ({control:?} = {value})"));
             }
-            self.push_debug(entry);
+            if !startup_update.consumed {
+                self.push_debug(entry);
+            }
+            if startup_update.completed {
+                if let Some(sync) = self.startup_sync.take() {
+                    self.user_preset_names = sync.preset_names().to_vec();
+                }
+                self.push_debug("MIDI sync: loaded all 99 user preset names");
+            }
+        }
+    }
+
+    fn send_startup_messages(&mut self, messages: Vec<Vec<u8>>) {
+        for message in messages {
+            self.send_startup_message(message);
+            if self
+                .startup_sync
+                .as_ref()
+                .is_some_and(|sync| !sync.is_active())
+            {
+                break;
+            }
+        }
+    }
+
+    fn send_startup_message(&mut self, message: Vec<u8>) {
+        let is_chunk_ack = message.get(12) == Some(&0x04);
+        let is_preset_request = message.get(8) == Some(&0x11)
+            && message.get(9..14) == Some(&[0x13, 0x01, 0x00, 0x00, 0x01]);
+        let log_preset_request = is_preset_request
+            && message
+                .get(14)
+                .is_some_and(|index| usize::from(*index) % 10 == 0);
+        let log_message = !is_chunk_ack && (!is_preset_request || log_preset_request);
+        if let Some(session) = self.session.as_mut() {
+            match session.send(&message) {
+                Ok(()) => {
+                    if log_message {
+                        self.push_debug(format!("TX startup: {}", format_bytes(&message)));
+                    }
+                }
+                Err(error) => {
+                    let error = format!("Startup sync send failed: {error:#}");
+                    if let Some(sync) = self.startup_sync.as_mut() {
+                        sync.fail(error.clone());
+                    }
+                    self.last_error = Some(error.clone());
+                    self.push_debug(format!("ERROR: {error}"));
+                }
+            }
+        }
+    }
+
+    fn check_startup_timeout(&mut self) {
+        let now = Instant::now();
+        if let Some(sync) = self.startup_sync.as_mut() {
+            sync.check_timeout(now);
+        }
+        if let Some(error) = self
+            .startup_sync
+            .as_ref()
+            .and_then(StartupSync::failure)
+            .map(str::to_owned)
+        {
+            self.startup_sync = None;
+            self.last_error = Some(error.clone());
+            self.push_debug(format!("ERROR: {error}"));
         }
     }
 
@@ -294,6 +392,14 @@ impl Gp100App {
     }
 
     fn draw_panels(&mut self, ctx: &egui::Context) {
+        if let Some(sync) = self.startup_sync.as_ref() {
+            if sync.is_active() {
+                let (completed, total, status) = sync.progress();
+                ui::startup_modal::draw(ctx, completed, total, &status);
+                return;
+            }
+        }
+
         let mut commands = Vec::new();
         let header_action = ui::header::draw(
             ctx,
@@ -330,7 +436,11 @@ impl Gp100App {
                 .default_width(290.0)
                 .min_width(220.0)
                 .show(ctx, |ui| {
-                    commands.extend(ui::patch_browser::draw(ui, &mut self.selected_patch));
+                    commands.extend(ui::patch_browser::draw(
+                        ui,
+                        &mut self.selected_patch,
+                        &self.user_preset_names,
+                    ));
                 });
         }
 
